@@ -1,0 +1,145 @@
+#pragma kernel Init
+#pragma kernel Simulate
+
+struct Particle
+{
+    float4 positionAge;
+    float4 velocityLife;
+    float4 color;
+};
+
+RWStructuredBuffer<Particle> _Particles;
+
+AppendStructuredBuffer<uint> _AliveList;
+
+uint _MaxParticles;
+uint _Frame;
+float _DeltaTime;
+float3 _EmitterPosition;
+
+// 简单的 GPU 随机数生成
+uint Hash(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float Random01(uint seed)
+{
+    return (Hash(seed) & 0x00FFFFFFu) / 16777216.0;
+}
+
+// 初始化粒子
+[numthreads(256, 1, 1)]
+void Init(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+
+    if (index >= _MaxParticles)
+        return;
+
+    Particle p;
+
+    // Age 小于 0，表示粒子尚未出生
+    // 随机化出生时间，避免所有粒子同时出现
+    p.positionAge = float4(
+        _EmitterPosition,
+        -0.01 - Random01(index) * 4.0
+    );
+
+    p.velocityLife = 0;
+    p.color = float4(1.0, 1.0, 1.0, 1.0);
+
+    _Particles[index] = p;
+}
+
+// 生成粒子
+Particle Spawn(uint index)
+{
+    uint seed = Hash(index ^ Hash(_Frame));
+
+    float angle = Random01(seed) * 6.2831853;
+    float speed = lerp(1.0, 3.0, Random01(seed + 1));
+
+    float3 velocity = float3(
+        cos(angle) * speed,
+        lerp(4.0, 8.0, Random01(seed + 2)),
+        sin(angle) * speed
+    );
+
+    float lifetime = lerp(
+        1.5, 3.5, Random01(seed + 3)
+    );
+
+    float r = 1.0, g = 0.7 + 0.3 * Random01(seed + 4), b = 0.5 * Random01(seed + 6);
+
+    Particle p;
+
+    p.positionAge = float4(_EmitterPosition, 0);
+    p.velocityLife = float4(velocity, lifetime);
+    p.color = float4(r, g, b, 1.0);
+
+    return p;
+}
+
+// 每帧执行粒子模拟
+[numthreads(256, 1, 1)]
+void Simulate(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+
+    if (index >= _MaxParticles)
+        return;
+
+    Particle p = _Particles[index];
+
+    // 尚未出生，或者正在等待重生
+    if (p.positionAge.w < 0)
+    {
+        p.positionAge.w += _DeltaTime;
+
+        if (p.positionAge.w >= 0)
+        {
+            p = Spawn(index);
+        }
+        else
+        {
+            _Particles[index] = p;
+            return;
+        }
+    }
+    else
+    {
+        p.positionAge.w += _DeltaTime;
+
+        // 判断粒子是否死亡
+        if (p.positionAge.w >= p.velocityLife.w)
+        {
+            // 死亡后进入冷却时间
+            p.positionAge.w =
+                -0.2 - Random01(index ^ _Frame);
+
+            _Particles[index] = p;
+            return;
+        }
+
+        // 重力
+        float3 gravity = float3(0, -4.0, 0);
+
+        // 半隐式欧拉积分
+        p.velocityLife.xyz += gravity * _DeltaTime;
+
+        p.positionAge.xyz +=
+            p.velocityLife.xyz * _DeltaTime;
+    }
+
+    // 写回粒子数据
+    _Particles[index] = p;
+
+    // 将存活粒子的索引加入 Alive List
+    _AliveList.Append(index);
+}

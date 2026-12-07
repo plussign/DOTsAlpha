@@ -43,6 +43,10 @@ The current `CubeMoveSystem` updates rotation and color only; it does not transl
 - `Assets/Materials/CubeMat.mat` and `CubeSG.shadergraph`: cube material and shader; keep `_BaseColor` compatible with the ECS material property.
 - `Assets/Settings/Rendering/`: URP pipeline, renderer, and post-processing assets.
 
+## Playground window
+
+In `Assets/StarterAssets/ThirdPersonController/Scenes/Playground.unity`, the main camera includes `Scene02` in its Culling Mask. The Opaque and Transparent Layer Masks on `Game_URP_Renderer` exclude that layer from the main color passes. The `ObjectsBehindWindowRendererFeature` reuses the main camera's culling results and draws `Scene02` with two Forward passes before the window is drawn. Both passes use `WorldWindowRT02` for color and depth. If you assign a different **Target Texture**, give it a depth buffer and update the window material's `_ReflactionMap` texture to match.
+
 ## Development and validation
 
 From the repository root in PowerShell, set `$Editor` to the installed Tuanjie Editor executable and open the project:

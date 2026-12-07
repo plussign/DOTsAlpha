@@ -1,6 +1,5 @@
 using Unity.Collections;
 using Unity.Entities;
-using Unity.Mathematics;
 using Unity.Transforms;
 
 // Run once: clone the baked renderable entity prefab 1000 times.
@@ -33,7 +32,7 @@ public partial struct CubeSpawnSystem : ISystem
                 int row = i / settings.Columns;
                 int column = i % settings.Columns;
 
-                transform.Position = new float3(minX + column * settings.Step, 0f, minZ + row * settings.Step);
+                transform.Position = new Unity.Mathematics.float3(minX + column * settings.Step, 0f, minZ + row * settings.Step);
                 manager.SetComponentData(entity, transform);
 
                 uint seed = random.NextUInt();

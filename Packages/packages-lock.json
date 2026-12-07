@@ -27,6 +27,15 @@
       },
       "url": "https://packages.tuanjie.cn"
     },
+    "com.unity.cinemachine": {
+      "version": "2.10.3",
+      "depth": 0,
+      "source": "registry",
+      "dependencies": {
+        "com.unity.test-framework": "1.1.31"
+      },
+      "url": "https://packages.tuanjie.cn"
+    },
     "com.unity.collections": {
       "version": "2.5.7",
       "depth": 1,
@@ -124,6 +133,15 @@
       "depth": 1,
       "source": "registry",
       "dependencies": {},
+      "url": "https://packages.tuanjie.cn"
+    },
+    "com.unity.inputsystem": {
+      "version": "1.12.0",
+      "depth": 0,
+      "source": "registry",
+      "dependencies": {
+        "com.unity.modules.uielements": "1.0.0"
+      },
       "url": "https://packages.tuanjie.cn"
     },
     "com.unity.mathematics": {
