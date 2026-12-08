@@ -30,7 +30,7 @@ public class GPUParticleSystem : MonoBehaviour
     private GraphicsBuffer nextAliveList;
     private GraphicsBuffer deadList;
     private GraphicsBuffer visibleList;
-    private GraphicsBuffer listCount;
+    private GraphicsBuffer counters;
     private GraphicsBuffer dispatchArgs;
     private GraphicsBuffer drawArgs;
 
@@ -41,7 +41,10 @@ public class GPUParticleSystem : MonoBehaviour
     private int capacity;
     private int frame;
     private float emissionRemainder;
-    private int buildDispatchArgsKernel;
+    private int aliveCountInOffset;
+    private int prepareSimulateKernel;
+    private int prepareEmitKernel;
+    private int prepareCullKernel;
     private int emitKernel;
     private int simulateKernel;
     private int cullKernel;
@@ -64,24 +67,28 @@ public class GPUParticleSystem : MonoBehaviour
 
         capacity = Mathf.Clamp(maxParticles, 1, MaxDispatchGroups * ThreadsPerGroup);
         frame = 0;
+        aliveCountInOffset = 0;
         emissionRemainder = 0f;
         emissionWindowAge = 0f;
         emissionBounds = previousEmissionBounds = new Bounds(transform.position, Vector3.zero);
 
         runtimeCompute = Instantiate(computeShader);
         int initKernel = runtimeCompute.FindKernel("Init");
-        buildDispatchArgsKernel = runtimeCompute.FindKernel("BuildDispatchArgs");
+        prepareSimulateKernel = runtimeCompute.FindKernel("PrepareSimulate");
+        prepareEmitKernel = runtimeCompute.FindKernel("PrepareEmit");
+        prepareCullKernel = runtimeCompute.FindKernel("PrepareCull");
         emitKernel = runtimeCompute.FindKernel("Emit");
         simulateKernel = runtimeCompute.FindKernel("Simulate");
         cullKernel = runtimeCompute.FindKernel("Cull");
 
         particleBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, ParticleStride);
-        aliveList = new GraphicsBuffer(GraphicsBuffer.Target.Append, capacity, sizeof(uint));
-        nextAliveList = new GraphicsBuffer(GraphicsBuffer.Target.Append, capacity, sizeof(uint));
-        deadList = new GraphicsBuffer(GraphicsBuffer.Target.Append, capacity, sizeof(uint));
-        visibleList = new GraphicsBuffer(GraphicsBuffer.Target.Append, capacity, sizeof(uint));
-        listCount = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1, sizeof(uint));
-        dispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments, 3, sizeof(uint));
+        aliveList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, sizeof(uint));
+        nextAliveList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, sizeof(uint));
+        deadList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, sizeof(uint));
+        visibleList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, sizeof(uint));
+        // The compute shader stores both Alive counts, the Dead count, and the current emit count.
+        counters = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 4, sizeof(uint));
+        dispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments, 3, sizeof(uint));
 
         quadMesh = CreateQuad();
         drawArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments, 1, GraphicsBuffer.IndirectDrawIndexedArgs.size);
@@ -95,21 +102,26 @@ public class GPUParticleSystem : MonoBehaviour
             }
         });
 
-        aliveList.SetCounterValue(0);
-        deadList.SetCounterValue(0);
         runtimeCompute.SetInt("_MaxParticles", capacity);
-        runtimeCompute.SetBuffer(initKernel, "_DeadListAppend", deadList);
+        runtimeCompute.SetBuffer(initKernel, "_DeadListOut", deadList);
+        runtimeCompute.SetBuffer(initKernel, "_Counters", counters);
         runtimeCompute.Dispatch(initKernel, GetThreadGroups(capacity), 1, 1);
 
-        runtimeCompute.SetBuffer(buildDispatchArgsKernel, "_ListCount", listCount);
-        runtimeCompute.SetBuffer(buildDispatchArgsKernel, "_DispatchArgs", dispatchArgs);
-        runtimeCompute.SetBuffer(simulateKernel, "_ListCount", listCount);
+        runtimeCompute.SetBuffer(prepareSimulateKernel, "_Counters", counters);
+        runtimeCompute.SetBuffer(prepareSimulateKernel, "_DispatchArgs", dispatchArgs);
+        runtimeCompute.SetBuffer(prepareEmitKernel, "_Counters", counters);
+        runtimeCompute.SetBuffer(prepareEmitKernel, "_DispatchArgs", dispatchArgs);
+        runtimeCompute.SetBuffer(prepareCullKernel, "_CountersRead", counters);
+        runtimeCompute.SetBuffer(prepareCullKernel, "_DispatchArgs", dispatchArgs);
+        runtimeCompute.SetBuffer(prepareCullKernel, "_DrawArgs", drawArgs);
+        runtimeCompute.SetBuffer(simulateKernel, "_Counters", counters);
         runtimeCompute.SetBuffer(simulateKernel, "_Particles", particleBuffer);
-        runtimeCompute.SetBuffer(simulateKernel, "_DeadListAppend", deadList);
-        runtimeCompute.SetBuffer(emitKernel, "_ListCount", listCount);
+        runtimeCompute.SetBuffer(simulateKernel, "_DeadListOut", deadList);
+        runtimeCompute.SetBuffer(emitKernel, "_CountersRead", counters);
         runtimeCompute.SetBuffer(emitKernel, "_Particles", particleBuffer);
-        runtimeCompute.SetBuffer(emitKernel, "_DeadListConsume", deadList);
-        runtimeCompute.SetBuffer(cullKernel, "_ListCount", listCount);
+        runtimeCompute.SetBuffer(emitKernel, "_DeadListIn", deadList);
+        runtimeCompute.SetBuffer(cullKernel, "_CountersRead", counters);
+        runtimeCompute.SetBuffer(cullKernel, "_DrawArgs", drawArgs);
         runtimeCompute.SetBuffer(cullKernel, "_ParticleData", particleBuffer);
         runtimeCompute.SetBuffer(cullKernel, "_VisibleList", visibleList);
 
@@ -135,11 +147,14 @@ public class GPUParticleSystem : MonoBehaviour
 
     private void Simulate(float deltaTime, Vector3 emitterPosition)
     {
-        nextAliveList.SetCounterValue(0);
+        int aliveCountOutOffset = sizeof(uint) - aliveCountInOffset;
+        runtimeCompute.SetInt("_AliveCountInOffset", aliveCountInOffset);
+        runtimeCompute.SetInt("_AliveCountOutOffset", aliveCountOutOffset);
         runtimeCompute.SetFloat("_DeltaTime", deltaTime);
         runtimeCompute.SetBuffer(simulateKernel, "_AliveListIn", aliveList);
         runtimeCompute.SetBuffer(simulateKernel, "_AliveListOut", nextAliveList);
-        DispatchAlive(simulateKernel);
+        runtimeCompute.Dispatch(prepareSimulateKernel, 1, 1, 1);
+        runtimeCompute.DispatchIndirect(simulateKernel, dispatchArgs);
 
         float emission = Mathf.Min(capacity, emissionRemainder + Mathf.Max(0f, emissionRate) * capacity * deltaTime);
         int emitCount = Mathf.FloorToInt(emission);
@@ -147,23 +162,17 @@ public class GPUParticleSystem : MonoBehaviour
 
         if (emitCount > 0)
         {
-            GraphicsBuffer.CopyCount(deadList, listCount, 0);
             runtimeCompute.SetInt("_EmitCount", emitCount);
             runtimeCompute.SetInt("_Frame", frame);
             runtimeCompute.SetVector("_EmitterPosition", emitterPosition);
             runtimeCompute.SetBuffer(emitKernel, "_AliveListOut", nextAliveList);
-            runtimeCompute.Dispatch(emitKernel, GetThreadGroups(emitCount), 1, 1);
+            runtimeCompute.Dispatch(prepareEmitKernel, 1, 1, 1);
+            runtimeCompute.DispatchIndirect(emitKernel, dispatchArgs);
         }
 
         (aliveList, nextAliveList) = (nextAliveList, aliveList);
+        aliveCountInOffset = aliveCountOutOffset;
         frame++;
-    }
-
-    private void DispatchAlive(int kernel)
-    {
-        GraphicsBuffer.CopyCount(aliveList, listCount, 0);
-        runtimeCompute.Dispatch(buildDispatchArgsKernel, 1, 1, 1);
-        runtimeCompute.DispatchIndirect(kernel, dispatchArgs);
     }
 
     private void CullAndDraw(Camera camera)
@@ -177,14 +186,12 @@ public class GPUParticleSystem : MonoBehaviour
         }
 
         float particleSize = particleMaterial.GetFloat("_Size");
+        runtimeCompute.SetInt("_AliveCountInOffset", aliveCountInOffset);
         runtimeCompute.SetFloat("_ParticleSize", particleSize);
         runtimeCompute.SetVectorArray("_FrustumPlanes", frustumPlaneVectors);
         runtimeCompute.SetBuffer(cullKernel, "_AliveListIn", aliveList);
-        visibleList.SetCounterValue(0);
-        DispatchAlive(cullKernel);
-
-        // instanceCount is the second uint of the indexed draw arguments.
-        GraphicsBuffer.CopyCount(visibleList, drawArgs, sizeof(uint));
+        runtimeCompute.Dispatch(prepareCullKernel, 1, 1, 1);
+        runtimeCompute.DispatchIndirect(cullKernel, dispatchArgs);
 
         Bounds drawBounds = emissionBounds;
         drawBounds.Encapsulate(previousEmissionBounds);
@@ -251,7 +258,7 @@ public class GPUParticleSystem : MonoBehaviour
         nextAliveList?.Release();
         deadList?.Release();
         visibleList?.Release();
-        listCount?.Release();
+        counters?.Release();
         dispatchArgs?.Release();
         drawArgs?.Release();
 

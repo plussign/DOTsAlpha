@@ -51,7 +51,7 @@ In `Assets/StarterAssets/ThirdPersonController/Scenes/Playground.unity`, the mai
 
 Open `Assets/StarterAssets/ThirdPersonController/Scenes/Playground.unity` and enter Play Mode. Select `GPUParticleEmitter` to set the pool size with **Max Particles** before enabling the component. **Emission Rate** is the fraction of that pool emitted per second. At the default `0.25`, the scene requests 2,500 births per second from its 10,000-slot pool. Set **Target Camera** to choose the camera that draws the particles. If left empty, the demo uses the camera tagged `MainCamera`.
 
-The compute shader updates the current Alive List through `DispatchIndirect`. Survivors and new particles go into the next Alive List, and expired slots return to the Dead List for reuse. A second indirect dispatch culls the updated list against the selected camera's frustum. The Visible List counter drives the instance count for `RenderMeshIndirect`.
+The compute shader uses `DispatchIndirect` for simulation, emission, and frustum culling. Simulation and culling compact particle indices with a wave prefix sum and group-shared memory. Each group reserves a contiguous range with one global atomic add per nonempty output list. Devices without wave support use a group-shared scan. Emission reserves ranges in the Dead List and next Alive List before dispatch. Culling writes the Visible List and updates the instance count in the `RenderMeshIndirect` arguments.
 
 ## Development and validation
 

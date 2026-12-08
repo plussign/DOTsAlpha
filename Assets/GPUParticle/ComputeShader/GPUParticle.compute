@@ -1,10 +1,16 @@
 #pragma kernel Init
-#pragma kernel BuildDispatchArgs
+#pragma kernel PrepareSimulate
+#pragma kernel PrepareEmit
+#pragma kernel PrepareCull
 #pragma kernel Emit
 #pragma kernel Simulate
 #pragma kernel Cull
+#pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_ANY
 
 #define THREADS_PER_GROUP 256
+#define DEAD_COUNT_OFFSET 8
+#define EMIT_COUNT_OFFSET 12
+#define DRAW_INSTANCE_COUNT_INDEX 1
 
 struct Particle
 {
@@ -17,21 +23,85 @@ RWStructuredBuffer<Particle> _Particles;
 StructuredBuffer<Particle> _ParticleData;
 
 StructuredBuffer<uint> _AliveListIn;
-AppendStructuredBuffer<uint> _AliveListOut;
-AppendStructuredBuffer<uint> _DeadListAppend;
-ConsumeStructuredBuffer<uint> _DeadListConsume;
-AppendStructuredBuffer<uint> _VisibleList;
+RWStructuredBuffer<uint> _AliveListOut;
+RWStructuredBuffer<uint> _DeadListOut;
+StructuredBuffer<uint> _DeadListIn;
+RWStructuredBuffer<uint> _VisibleList;
 
-ByteAddressBuffer _ListCount;
-RWByteAddressBuffer _DispatchArgs;
+RWByteAddressBuffer _Counters;
+ByteAddressBuffer _CountersRead;
+RWBuffer<uint> _DispatchArgs;
+RWBuffer<uint> _DrawArgs;
 
 uint _MaxParticles;
+uint _AliveCountInOffset;
+uint _AliveCountOutOffset;
 uint _EmitCount;
 uint _Frame;
 float _DeltaTime;
 float3 _EmitterPosition;
 float _ParticleSize;
 float4 _FrustumPlanes[6];
+
+groupshared uint2 groupBase;
+
+#if defined(UNITY_DEVICE_SUPPORTS_WAVE_ANY)
+groupshared uint2 groupTotals;
+#else
+groupshared uint2 groupScan[THREADS_PER_GROUP];
+#endif
+
+uint2 GroupPrefixSum(uint2 selected, uint groupIndex, bool compactSecondList, out uint2 totals)
+{
+#if defined(UNITY_DEVICE_SUPPORTS_WAVE_ANY)
+    if (groupIndex == 0)
+        groupTotals = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    bool selectFirst = selected.x != 0;
+    bool selectSecond = selected.y != 0;
+    uint2 prefix = uint2(WavePrefixCountBits(selectFirst), 0);
+    uint2 waveTotals = uint2(WaveActiveCountBits(selectFirst), 0);
+    if (compactSecondList)
+    {
+        prefix.y = WavePrefixCountBits(selectSecond);
+        waveTotals.y = WaveActiveCountBits(selectSecond);
+    }
+    uint2 waveBase = 0;
+
+    // Each wave reserves a range in shared memory. The old count is its exclusive prefix.
+    // Wave order is arbitrary, so this does not rely on how lanes map to SV_GroupIndex.
+    if (WaveIsFirstLane())
+    {
+        if (waveTotals.x != 0)
+            InterlockedAdd(groupTotals.x, waveTotals.x, waveBase.x);
+        if (waveTotals.y != 0)
+            InterlockedAdd(groupTotals.y, waveTotals.y, waveBase.y);
+    }
+    waveBase.x = WaveReadLaneFirst(waveBase.x);
+    if (compactSecondList)
+        waveBase.y = WaveReadLaneFirst(waveBase.y);
+    GroupMemoryBarrierWithGroupSync();
+    totals = groupTotals;
+    return prefix + waveBase;
+#else
+    groupScan[groupIndex] = selected;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint step = 1; step < THREADS_PER_GROUP; step <<= 1)
+    {
+        uint2 previous = 0;
+        if (groupIndex >= step)
+            previous = groupScan[groupIndex - step];
+        GroupMemoryBarrierWithGroupSync();
+        groupScan[groupIndex] += previous;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    totals = groupScan[THREADS_PER_GROUP - 1];
+    return groupScan[groupIndex] - selected;
+#endif
+}
 
 uint Hash(uint x)
 {
@@ -52,15 +122,43 @@ float Random01(uint seed)
 void Init(uint3 id : SV_DispatchThreadID)
 {
     if (id.x < _MaxParticles)
-        _DeadListAppend.Append(id.x);
+        _DeadListOut[id.x] = id.x;
+
+    if (id.x == 0)
+        _Counters.Store4(0, uint4(0, 0, _MaxParticles, 0));
+}
+
+void SetDispatchCount(uint count)
+{
+    uint groups = (count + THREADS_PER_GROUP - 1) / THREADS_PER_GROUP;
+    _DispatchArgs[0] = groups;
+    _DispatchArgs[1] = 1;
+    _DispatchArgs[2] = 1;
 }
 
 [numthreads(1, 1, 1)]
-void BuildDispatchArgs(uint3 id : SV_DispatchThreadID)
+void PrepareSimulate()
 {
-    uint count = _ListCount.Load(0);
-    uint groups = (count + THREADS_PER_GROUP - 1) / THREADS_PER_GROUP;
-    _DispatchArgs.Store3(0, uint3(groups, 1, 1));
+    _Counters.Store(_AliveCountOutOffset, 0);
+    SetDispatchCount(_Counters.Load(_AliveCountInOffset));
+}
+
+[numthreads(1, 1, 1)]
+void PrepareEmit()
+{
+    uint deadCount = _Counters.Load(DEAD_COUNT_OFFSET);
+    uint emitCount = min(_EmitCount, deadCount);
+    _Counters.Store(DEAD_COUNT_OFFSET, deadCount - emitCount);
+    _Counters.Store(EMIT_COUNT_OFFSET, emitCount);
+    _Counters.Store(_AliveCountOutOffset, _Counters.Load(_AliveCountOutOffset) + emitCount);
+    SetDispatchCount(emitCount);
+}
+
+[numthreads(1, 1, 1)]
+void PrepareCull()
+{
+    _DrawArgs[DRAW_INSTANCE_COUNT_INDEX] = 0;
+    SetDispatchCount(_CountersRead.Load(_AliveCountInOffset));
 }
 
 Particle Spawn(uint index)
@@ -85,46 +183,59 @@ Particle Spawn(uint index)
 [numthreads(THREADS_PER_GROUP, 1, 1)]
 void Emit(uint3 id : SV_DispatchThreadID)
 {
-    // Every thread uses the same snapshot taken before this dispatch consumes any slots.
-    if (id.x >= min(_EmitCount, _ListCount.Load(0)))
+    uint emitCount = _CountersRead.Load(EMIT_COUNT_OFFSET);
+    if (id.x >= emitCount)
         return;
 
-    uint index = _DeadListConsume.Consume();
+    // PrepareEmit reserved contiguous ranges in both lists.
+    uint deadStart = _CountersRead.Load(DEAD_COUNT_OFFSET);
+    uint aliveStart = _CountersRead.Load(_AliveCountOutOffset) - emitCount;
+    uint index = _DeadListIn[deadStart + id.x];
     _Particles[index] = Spawn(index);
-    _AliveListOut.Append(index);
+    _AliveListOut[aliveStart + id.x] = index;
 }
 
 [numthreads(THREADS_PER_GROUP, 1, 1)]
-void Simulate(uint3 id : SV_DispatchThreadID)
+void Simulate(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
-    if (id.x >= _ListCount.Load(0))
-        return;
-
-    uint index = _AliveListIn[id.x];
-    Particle p = _Particles[index];
-    p.positionAge.w += _DeltaTime;
-
-    if (p.positionAge.w >= p.velocityLife.w)
+    uint index = 0;
+    bool survives = false;
+    bool expired = false;
+    if (id.x < _Counters.Load(_AliveCountInOffset))
     {
-        _DeadListAppend.Append(index);
-        return;
+        index = _AliveListIn[id.x];
+        Particle p = _Particles[index];
+        p.positionAge.w += _DeltaTime;
+        survives = p.positionAge.w < p.velocityLife.w;
+        expired = !survives;
+        if (survives)
+        {
+            p.velocityLife.xyz += float3(0, -4.0, 0) * _DeltaTime;
+            p.positionAge.xyz += p.velocityLife.xyz * _DeltaTime;
+            _Particles[index] = p;
+        }
     }
 
-    p.velocityLife.xyz += float3(0, -4.0, 0) * _DeltaTime;
-    p.positionAge.xyz += p.velocityLife.xyz * _DeltaTime;
-    _Particles[index] = p;
-    _AliveListOut.Append(index);
+    // Padded lanes contribute zero and still reach every group barrier.
+    uint2 totals;
+    uint2 prefix = GroupPrefixSum(uint2(survives, expired), groupIndex, true, totals);
+    if (groupIndex == 0)
+    {
+        if (totals.x != 0)
+            _Counters.InterlockedAdd(_AliveCountOutOffset, totals.x, groupBase.x);
+        if (totals.y != 0)
+            _Counters.InterlockedAdd(DEAD_COUNT_OFFSET, totals.y, groupBase.y);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (survives)
+        _AliveListOut[groupBase.x + prefix.x] = index;
+    if (expired)
+        _DeadListOut[groupBase.y + prefix.y] = index;
 }
 
-[numthreads(THREADS_PER_GROUP, 1, 1)]
-void Cull(uint3 id : SV_DispatchThreadID)
+bool IsVisible(Particle p)
 {
-    if (id.x >= _ListCount.Load(0))
-        return;
-
-    uint index = _AliveListIn[id.x];
-    Particle p = _ParticleData[index];
-
     // A sphere around the age-scaled billboard keeps quads that cross the viewport edge.
     float life01 = saturate(p.positionAge.w / p.velocityLife.w);
     float radius = abs(_ParticleSize) * lerp(1.0, 0.2, life01) * 0.70710678;
@@ -134,8 +245,29 @@ void Cull(uint3 id : SV_DispatchThreadID)
     {
         float4 plane = _FrustumPlanes[i];
         if (dot(plane.xyz, p.positionAge.xyz) + plane.w < -radius)
-            return;
+            return false;
     }
 
-    _VisibleList.Append(index);
+    return true;
+}
+
+[numthreads(THREADS_PER_GROUP, 1, 1)]
+void Cull(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    uint index = 0;
+    bool visible = false;
+    if (id.x < _CountersRead.Load(_AliveCountInOffset))
+    {
+        index = _AliveListIn[id.x];
+        visible = IsVisible(_ParticleData[index]);
+    }
+
+    uint2 totals;
+    uint2 prefix = GroupPrefixSum(uint2(visible, 0), groupIndex, false, totals);
+    if (groupIndex == 0 && totals.x != 0)
+        InterlockedAdd(_DrawArgs[DRAW_INSTANCE_COUNT_INDEX], totals.x, groupBase.x);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (visible)
+        _VisibleList[groupBase.x + prefix.x] = index;
 }
