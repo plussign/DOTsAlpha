@@ -47,6 +47,12 @@ The current `CubeMoveSystem` updates rotation and color only; it does not transl
 
 In `Assets/StarterAssets/ThirdPersonController/Scenes/Playground.unity`, the main camera includes `Scene02` in its Culling Mask. The Opaque and Transparent Layer Masks on `Game_URP_Renderer` exclude that layer from the main color passes. The `ObjectsBehindWindowRendererFeature` reuses the main camera's culling results and draws `Scene02` with two Forward passes before the window is drawn. Both passes use `WorldWindowRT02` for color and depth. If you assign a different **Target Texture**, give it a depth buffer and update the window material's `_ReflactionMap` texture to match.
 
+## GPU particle demo
+
+Open `Assets/StarterAssets/ThirdPersonController/Scenes/Playground.unity` and enter Play Mode. Select `GPUParticleEmitter` to set the pool size with **Max Particles** before enabling the component. **Emission Rate** is the fraction of that pool emitted per second. At the default `0.25`, the scene requests 2,500 births per second from its 10,000-slot pool. Set **Target Camera** to choose the camera that draws the particles. If left empty, the demo uses the camera tagged `MainCamera`.
+
+The compute shader updates the current Alive List through `DispatchIndirect`. Survivors and new particles go into the next Alive List, and expired slots return to the Dead List for reuse. A second indirect dispatch culls the updated list against the selected camera's frustum. The Visible List counter drives the instance count for `RenderMeshIndirect`.
+
 ## Development and validation
 
 From the repository root in PowerShell, set `$Editor` to the installed Tuanjie Editor executable and open the project:

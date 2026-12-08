@@ -42,7 +42,7 @@ Shader "Custom/GPUParticle"
             };
 
             StructuredBuffer<Particle> _Particles;
-            StructuredBuffer<uint> _AliveList;
+            StructuredBuffer<uint> _VisibleList;
 
             CBUFFER_START(UnityPerMaterial)
                 float4 _Color;
@@ -71,7 +71,7 @@ Shader "Custom/GPUParticle"
 
                 // 根据 Instance ID 获取实际粒子索引
                 uint instanceID = GetIndirectInstanceID(input.svInstanceID);
-                uint particleIndex = _AliveList[instanceID];
+                uint particleIndex = _VisibleList[instanceID];
 
                 Particle p = _Particles[particleIndex];
 
