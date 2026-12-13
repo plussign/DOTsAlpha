@@ -53,6 +53,12 @@ Open `Assets/StarterAssets/ThirdPersonController/Scenes/Playground.unity` and en
 
 The compute shader uses `DispatchIndirect` for simulation, emission, and frustum culling. Simulation and culling compact particle indices with a wave prefix sum and group-shared memory. Each group reserves a contiguous range with one global atomic add per nonempty output list. Devices without wave support use a group-shared scan. Emission reserves ranges in the Dead List and next Alive List before dispatch. Culling writes the Visible List and updates the instance count in the `RenderMeshIndirect` arguments.
 
+On devices that support async GPU readback, the demo samples the instance count about once per second while submitting draws. The Console logs the request frame, then the completion frame and the instance count from the requested frame.
+
+**Depth Occlusion** is enabled on the Playground emitter. For a full-viewport, non-XR Base camera with fixed resolution and MSAA disabled, the **GPU Particle Depth Culling** renderer feature reads URP's global `_CameraDepthTexture` before transparents and updates the indirect instance count. It computes the farthest depth in each 8×8 pixel tile once per camera and checks partially covered tiles at pixel resolution when needed. A billboard is culled only if its entire projected rectangle is behind the scene depth. Quads crossing the near or far plane fall back to the regular depth test.
+
+To check the result, put an opaque depth-writing object between the camera and the whole emitter. Toggle **Depth Occlusion** and compare `instanceCount` in the Console. With depth culling enabled, full occlusion should reduce the count to zero while the particles continue to simulate.
+
 ## Development and validation
 
 From the repository root in PowerShell, set `$Editor` to the installed Tuanjie Editor executable and open the project:

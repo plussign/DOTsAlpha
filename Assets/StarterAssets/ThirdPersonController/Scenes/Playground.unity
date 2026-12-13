@@ -3484,6 +3484,7 @@ MonoBehaviour:
   targetCamera: {fileID: 0}
   maxParticles: 10000
   emissionRate: 0.25
+  depthOcclusion: 1
 --- !u!4 &2081917586
 Transform:
   m_ObjectHideFlags: 0

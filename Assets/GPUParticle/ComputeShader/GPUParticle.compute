@@ -5,7 +5,13 @@
 #pragma kernel Emit
 #pragma kernel Simulate
 #pragma kernel Cull
+#pragma kernel BuildDepthTiles PARTICLE_DEPTH_CULL
+#pragma kernel CullWithDepth PARTICLE_DEPTH_CULL
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_ANY
+
+#if defined(PARTICLE_DEPTH_CULL)
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#endif
 
 #define THREADS_PER_GROUP 256
 #define DEAD_COUNT_OFFSET 8
@@ -42,6 +48,16 @@ float _DeltaTime;
 float3 _EmitterPosition;
 float _ParticleSize;
 float4 _FrustumPlanes[6];
+
+#if defined(PARTICLE_DEPTH_CULL)
+// URP binds the camera's depth RTHandle as a global texture before this pass.
+Texture2D<float> _CameraDepthTexture;
+RWStructuredBuffer<float> _DepthTilesOut;
+StructuredBuffer<float> _DepthTiles;
+float4x4 _ParticleDepthView;
+float4x4 _ParticleDepthProjection;
+float4 _ParticleDepthViewportSize; // xy = pixels, zw = tile counts
+#endif
 
 groupshared uint2 groupBase;
 
@@ -103,7 +119,7 @@ uint2 GroupPrefixSum(uint2 selected, uint groupIndex, bool compactSecondList, ou
 #endif
 }
 
-uint Hash(uint x)
+uint ParticleHash(uint x)
 {
     x ^= x >> 16;
     x *= 0x7feb352du;
@@ -115,7 +131,7 @@ uint Hash(uint x)
 
 float Random01(uint seed)
 {
-    return (Hash(seed) & 0x00FFFFFFu) / 16777216.0;
+    return (ParticleHash(seed) & 0x00FFFFFFu) / 16777216.0;
 }
 
 [numthreads(THREADS_PER_GROUP, 1, 1)]
@@ -163,7 +179,7 @@ void PrepareCull()
 
 Particle Spawn(uint index)
 {
-    uint seed = Hash(index ^ Hash(_Frame));
+    uint seed = ParticleHash(index ^ ParticleHash(_Frame));
 
     float angle = Random01(seed) * 6.2831853;
     float speed = lerp(1.0, 3.0, Random01(seed + 1));
@@ -234,11 +250,136 @@ void Simulate(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         _DeadListOut[groupBase.y + prefix.y] = index;
 }
 
+#if defined(PARTICLE_DEPTH_CULL)
+static const int TileSize = 8;
+
+float LoadParticleSceneDepth(int2 pixel)
+{
+    float depth = _CameraDepthTexture.Load(int3(pixel, 0));
+    #if UNITY_REVERSED_Z
+        depth = 1.0 - depth;
+    #endif
+    return depth;
+}
+
+[numthreads(8, 8, 1)]
+void BuildDepthTiles(uint3 id : SV_DispatchThreadID)
+{
+    uint2 tileCount = uint2(_ParticleDepthViewportSize.zw);
+    if (any(id.xy >= tileCount))
+        return;
+
+    int2 start = int2(id.xy) * TileSize;
+    int2 end = min(start + TileSize, int2(_ParticleDepthViewportSize.xy));
+    float farthest = 0.0;
+    for (int y = start.y; y < end.y; y++)
+    {
+        for (int x = start.x; x < end.x; x++)
+            farthest = max(farthest, LoadParticleSceneDepth(int2(x, y)));
+    }
+    _DepthTilesOut[id.y * tileCount.x + id.x] = farthest;
+}
+
+bool IsRectOccluded(int2 firstPixel, int2 endPixel, float depth)
+{
+    int2 firstTile = uint2(firstPixel) / uint(TileSize);
+    int2 lastTile = uint2(endPixel - 1) / uint(TileSize);
+    int columns = int(_ParticleDepthViewportSize.z);
+    [loop]
+    for (int ty = firstTile.y; ty <= lastTile.y; ty++)
+    {
+        [loop]
+        for (int tx = firstTile.x; tx <= lastTile.x; tx++)
+        {
+            if (_DepthTiles[ty * columns + tx] < depth)
+                continue;
+
+            // A clear pixel in a full tile is inside the quad. For edge tiles, check only the overlap.
+            int2 start = int2(tx, ty) * TileSize;
+            int2 end = min(start + TileSize, endPixel);
+            start = max(start, firstPixel);
+            if (all(end - start == TileSize))
+                return false;
+
+            [loop]
+            for (int y = start.y; y < end.y; y++)
+            {
+                [loop]
+                for (int x = start.x; x < end.x; x++)
+                {
+                    if (LoadParticleSceneDepth(int2(x, y)) >= depth)
+                        return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool IsOccluded(float3 position, float halfSize)
+{
+    // Project the same view-space quad as the particle vertex shader.
+    float4 center = mul(_ParticleDepthProjection, mul(_ParticleDepthView, float4(position, 1.0)));
+    float4 dx = mul(_ParticleDepthProjection, float4(halfSize, 0.0, 0.0, 0.0));
+    float4 dy = mul(_ParticleDepthProjection, float4(0.0, halfSize, 0.0, 0.0));
+    float4 corners[4] = { center - dx - dy, center + dx - dy, center - dx + dy, center + dx + dy };
+    float2 minUV = 1.0;
+    float2 maxUV = 0.0;
+    float nearestDepth = 1.0;
+
+    [unroll]
+    for (uint corner = 0; corner < 4; corner++)
+    {
+        float4 clip = corners[corner];
+        if (clip.w <= 0.0)
+            return false;
+
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = ndc.xy * 0.5 + 0.5;
+        #if UNITY_UV_STARTS_AT_TOP
+            uv.y = 1.0 - uv.y;
+        #endif
+
+        // Work in normalized depth increasing away from the camera on all backends.
+        #if UNITY_REVERSED_Z
+            float depth = 1.0 - ndc.z;
+        #else
+            float depth = (ndc.z - UNITY_NEAR_CLIP_VALUE) / (1.0 - UNITY_NEAR_CLIP_VALUE);
+        #endif
+
+        // Keep quads crossing the near or far plane. Their projected bounds would need clipping.
+        if (!(depth > 0.0 && depth < 1.0))
+            return false;
+
+        minUV = min(minUV, uv);
+        maxUV = max(maxUV, uv);
+        nearestDepth = min(nearestDepth, depth);
+    }
+
+    float2 viewportSize = _ParticleDepthViewportSize.xy;
+    int2 firstPixel = int2(floor(saturate(minUV) * viewportSize));
+    int2 endPixel = int2(ceil(saturate(maxUV) * viewportSize));
+    int2 size = endPixel - firstPixel;
+
+    if (any(size <= 0))
+        return false;
+
+    uint width, height;
+    _CameraDepthTexture.GetDimensions(width, height);
+    if (any(uint2(width, height) != uint2(viewportSize)))
+        return false;
+
+    const float depthBias = 0.000001;
+    return IsRectOccluded(firstPixel, endPixel, nearestDepth - depthBias);
+}
+#endif
+
 bool IsVisible(Particle p)
 {
     // A sphere around the age-scaled billboard keeps quads that cross the viewport edge.
     float life01 = saturate(p.positionAge.w / p.velocityLife.w);
-    float radius = abs(_ParticleSize) * lerp(1.0, 0.2, life01) * 0.70710678;
+    float halfSize = abs(_ParticleSize) * lerp(1.0, 0.2, life01) * 0.5;
+    float radius = halfSize * 1.41421356;
 
     [unroll]
     for (uint i = 0; i < 6; i++)
@@ -248,17 +389,20 @@ bool IsVisible(Particle p)
             return false;
     }
 
-    return true;
+    #if defined(PARTICLE_DEPTH_CULL)
+        return !IsOccluded(p.positionAge.xyz, halfSize);
+    #else
+        return true;
+    #endif
 }
 
-[numthreads(THREADS_PER_GROUP, 1, 1)]
-void Cull(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+void CullParticles(uint id, uint groupIndex)
 {
     uint index = 0;
     bool visible = false;
-    if (id.x < _CountersRead.Load(_AliveCountInOffset))
+    if (id < _CountersRead.Load(_AliveCountInOffset))
     {
-        index = _AliveListIn[id.x];
+        index = _AliveListIn[id];
         visible = IsVisible(_ParticleData[index]);
     }
 
@@ -270,4 +414,16 @@ void Cull(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 
     if (visible)
         _VisibleList[groupBase.x + prefix.x] = index;
+}
+
+[numthreads(THREADS_PER_GROUP, 1, 1)]
+void Cull(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    CullParticles(id.x, groupIndex);
+}
+
+[numthreads(THREADS_PER_GROUP, 1, 1)]
+void CullWithDepth(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    CullParticles(id.x, groupIndex);
 }

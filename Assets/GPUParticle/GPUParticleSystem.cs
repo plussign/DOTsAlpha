@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -15,12 +16,25 @@ public class GPUParticleSystem : MonoBehaviour
     [Tooltip("Fraction of the particle pool emitted per second.")]
     public float emissionRate = 0.25f;
 
+    [Tooltip("Cull fully occluded particles when the camera renderer has the GPU Particle Depth Culling feature.")]
+    public bool depthOcclusion = true;
+
     private const int ParticleStride = 48;
     private const int ThreadsPerGroup = 256; // Matches GPUParticle.compute.
     private const int MaxDispatchGroups = 65535;
     private const float MaxParticleLifetime = 3.5f;
     private const float MaxParticleTravel = 12f;
     private const float QuadRadius = 0.70710678f;
+    private const double DrawCountReadbackInterval = 1.0;
+    private const int DrawInstanceCountOffset = sizeof(uint); // Matches DRAW_INSTANCE_COUNT_INDEX in GPUParticle.compute.
+
+    internal static readonly List<GPUParticleSystem> ActiveSystems = new List<GPUParticleSystem>();
+    private static readonly int AliveListInId = Shader.PropertyToID("_AliveListIn");
+    private static readonly int DepthViewId = Shader.PropertyToID("_ParticleDepthView");
+    private static readonly int DepthProjectionId = Shader.PropertyToID("_ParticleDepthProjection");
+    private static readonly int DepthViewportSizeId = Shader.PropertyToID("_ParticleDepthViewportSize");
+    private static readonly int DepthTilesOutId = Shader.PropertyToID("_DepthTilesOut");
+    private static readonly int DepthTilesId = Shader.PropertyToID("_DepthTiles");
 
     private readonly Plane[] frustumPlanes = new Plane[6];
     private readonly Vector4[] frustumPlaneVectors = new Vector4[6];
@@ -33,6 +47,8 @@ public class GPUParticleSystem : MonoBehaviour
     private GraphicsBuffer counters;
     private GraphicsBuffer dispatchArgs;
     private GraphicsBuffer drawArgs;
+    private double nextDrawCountReadbackTime;
+    private bool drawCountReadbackPending;
 
     private ComputeShader runtimeCompute;
     private Mesh quadMesh;
@@ -48,10 +64,14 @@ public class GPUParticleSystem : MonoBehaviour
     private int emitKernel;
     private int simulateKernel;
     private int cullKernel;
+    private int buildDepthTilesKernel;
+    private int depthCullKernel;
 
     private Bounds emissionBounds;
     private Bounds previousEmissionBounds;
     private float emissionWindowAge;
+
+    internal Camera DrawCamera { get; private set; }
 
     private void OnEnable()
     {
@@ -71,6 +91,7 @@ public class GPUParticleSystem : MonoBehaviour
         emissionRemainder = 0f;
         emissionWindowAge = 0f;
         emissionBounds = previousEmissionBounds = new Bounds(transform.position, Vector3.zero);
+        nextDrawCountReadbackTime = Time.unscaledTimeAsDouble + DrawCountReadbackInterval;
 
         runtimeCompute = Instantiate(computeShader);
         int initKernel = runtimeCompute.FindKernel("Init");
@@ -80,6 +101,8 @@ public class GPUParticleSystem : MonoBehaviour
         emitKernel = runtimeCompute.FindKernel("Emit");
         simulateKernel = runtimeCompute.FindKernel("Simulate");
         cullKernel = runtimeCompute.FindKernel("Cull");
+        buildDepthTilesKernel = runtimeCompute.FindKernel("BuildDepthTiles");
+        depthCullKernel = runtimeCompute.FindKernel("CullWithDepth");
 
         particleBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, ParticleStride);
         aliveList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, sizeof(uint));
@@ -120,18 +143,20 @@ public class GPUParticleSystem : MonoBehaviour
         runtimeCompute.SetBuffer(emitKernel, "_CountersRead", counters);
         runtimeCompute.SetBuffer(emitKernel, "_Particles", particleBuffer);
         runtimeCompute.SetBuffer(emitKernel, "_DeadListIn", deadList);
-        runtimeCompute.SetBuffer(cullKernel, "_CountersRead", counters);
-        runtimeCompute.SetBuffer(cullKernel, "_DrawArgs", drawArgs);
-        runtimeCompute.SetBuffer(cullKernel, "_ParticleData", particleBuffer);
-        runtimeCompute.SetBuffer(cullKernel, "_VisibleList", visibleList);
+        BindCullBuffers(cullKernel);
+        BindCullBuffers(depthCullKernel);
 
         properties = new MaterialPropertyBlock();
         properties.SetBuffer("_Particles", particleBuffer);
         properties.SetBuffer("_VisibleList", visibleList);
+
+        ActiveSystems.Add(this);
+        RenderPipelineManager.endCameraRendering += OnEndCameraRendering;
     }
 
     private void LateUpdate()
     {
+        DrawCamera = null;
         if (particleBuffer == null)
             return;
 
@@ -141,8 +166,21 @@ public class GPUParticleSystem : MonoBehaviour
         UpdateEmissionBounds(deltaTime, emitterPosition);
 
         Camera camera = targetCamera ? targetCamera : Camera.main;
-        if (camera && camera.isActiveAndEnabled && (camera.cullingMask & (1 << gameObject.layer)) != 0)
-            CullAndDraw(camera);
+        if (!camera || !camera.isActiveAndEnabled || (camera.cullingMask & (1 << gameObject.layer)) == 0)
+            return;
+
+        DrawCamera = camera;
+        CullAndDraw(camera);
+        if (GraphicsSettings.currentRenderPipeline == null)
+            RequestDrawCountReadback();
+    }
+
+    private void BindCullBuffers(int kernel)
+    {
+        runtimeCompute.SetBuffer(kernel, "_CountersRead", counters);
+        runtimeCompute.SetBuffer(kernel, "_DrawArgs", drawArgs);
+        runtimeCompute.SetBuffer(kernel, "_ParticleData", particleBuffer);
+        runtimeCompute.SetBuffer(kernel, "_VisibleList", visibleList);
     }
 
     private void Simulate(float deltaTime, Vector3 emitterPosition)
@@ -151,7 +189,7 @@ public class GPUParticleSystem : MonoBehaviour
         runtimeCompute.SetInt("_AliveCountInOffset", aliveCountInOffset);
         runtimeCompute.SetInt("_AliveCountOutOffset", aliveCountOutOffset);
         runtimeCompute.SetFloat("_DeltaTime", deltaTime);
-        runtimeCompute.SetBuffer(simulateKernel, "_AliveListIn", aliveList);
+        runtimeCompute.SetBuffer(simulateKernel, AliveListInId, aliveList);
         runtimeCompute.SetBuffer(simulateKernel, "_AliveListOut", nextAliveList);
         runtimeCompute.Dispatch(prepareSimulateKernel, 1, 1, 1);
         runtimeCompute.DispatchIndirect(simulateKernel, dispatchArgs);
@@ -168,6 +206,8 @@ public class GPUParticleSystem : MonoBehaviour
             runtimeCompute.SetBuffer(emitKernel, "_AliveListOut", nextAliveList);
             runtimeCompute.Dispatch(prepareEmitKernel, 1, 1, 1);
             runtimeCompute.DispatchIndirect(emitKernel, dispatchArgs);
+
+            //Debug.Log($"[Frame {frame}] Emitted {emitCount} particles. emission count: {emission}. emission remainder: {emissionRemainder}");
         }
 
         (aliveList, nextAliveList) = (nextAliveList, aliveList);
@@ -189,7 +229,7 @@ public class GPUParticleSystem : MonoBehaviour
         runtimeCompute.SetInt("_AliveCountInOffset", aliveCountInOffset);
         runtimeCompute.SetFloat("_ParticleSize", particleSize);
         runtimeCompute.SetVectorArray("_FrustumPlanes", frustumPlaneVectors);
-        runtimeCompute.SetBuffer(cullKernel, "_AliveListIn", aliveList);
+        runtimeCompute.SetBuffer(cullKernel, AliveListInId, aliveList);
         runtimeCompute.Dispatch(prepareCullKernel, 1, 1, 1);
         runtimeCompute.DispatchIndirect(cullKernel, dispatchArgs);
 
@@ -207,6 +247,65 @@ public class GPUParticleSystem : MonoBehaviour
             receiveShadows = false
         };
         Graphics.RenderMeshIndirect(renderParams, quadMesh, drawArgs);
+    }
+
+    internal void BuildDepthTiles(CommandBuffer cmd, GraphicsBuffer depthTiles, Vector4 viewportSize)
+    {
+        cmd.SetComputeVectorParam(runtimeCompute, DepthViewportSizeId, viewportSize);
+        cmd.SetComputeBufferParam(runtimeCompute, buildDepthTilesKernel, DepthTilesOutId, depthTiles);
+        cmd.DispatchCompute(runtimeCompute, buildDepthTilesKernel, ((int)viewportSize.z + 7) / 8,
+            ((int)viewportSize.w + 7) / 8, 1);
+    }
+
+    internal void CullWithDepth(CommandBuffer cmd, Matrix4x4 view, Matrix4x4 projection,
+        Vector4 viewportSize, GraphicsBuffer depthTiles)
+    {
+        cmd.SetComputeBufferParam(runtimeCompute, depthCullKernel, DepthTilesId, depthTiles);
+        cmd.SetComputeMatrixParam(runtimeCompute, DepthViewId, view);
+        cmd.SetComputeMatrixParam(runtimeCompute, DepthProjectionId, projection);
+        cmd.SetComputeVectorParam(runtimeCompute, DepthViewportSizeId, viewportSize);
+        cmd.SetComputeBufferParam(runtimeCompute, depthCullKernel, AliveListInId, aliveList);
+
+        // Replace the frustum-only results before URP executes the queued indirect draw.
+        cmd.DispatchCompute(runtimeCompute, prepareCullKernel, 1, 1, 1);
+        cmd.DispatchCompute(runtimeCompute, depthCullKernel, dispatchArgs, 0);
+    }
+
+    private void OnEndCameraRendering(ScriptableRenderContext context, Camera camera)
+    {
+        if (camera == DrawCamera)
+            RequestDrawCountReadback();
+    }
+
+    private void RequestDrawCountReadback()
+    {
+        double now = Time.unscaledTimeAsDouble;
+        if (now < nextDrawCountReadbackTime || drawCountReadbackPending || !SystemInfo.supportsAsyncGPUReadback)
+            return;
+
+        nextDrawCountReadbackTime = now + DrawCountReadbackInterval;
+        drawCountReadbackPending = true;
+
+        int requestFrame = Time.frameCount;
+        GraphicsBuffer source = drawArgs;
+        Debug.Log($"[GPU Particle] drawArgs readback requested: requestFrame={requestFrame}", this);
+        AsyncGPUReadback.Request(source, sizeof(uint), DrawInstanceCountOffset, request =>
+        {
+            int completionFrame = Time.frameCount;
+            if (source == drawArgs)
+                drawCountReadbackPending = false;
+            else
+                source.Release();
+
+            if (request.hasError)
+            {
+                Debug.LogWarning($"[GPU Particle] drawArgs readback failed: requestFrame={requestFrame}, completionFrame={completionFrame}", this);
+                return;
+            }
+
+            uint instanceCount = request.GetData<uint>()[0];
+            Debug.Log($"[GPU Particle] drawArgs readback completed: requestFrame={requestFrame}, completionFrame={completionFrame}, instanceCount={instanceCount}", this);
+        });
     }
 
     private void UpdateEmissionBounds(float deltaTime, Vector3 emitterPosition)
@@ -252,6 +351,10 @@ public class GPUParticleSystem : MonoBehaviour
 
     private void OnDisable()
     {
+        RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
+        ActiveSystems.Remove(this);
+        DrawCamera = null;
+
         particleBuffer?.Release();
         particleBuffer = null;
         aliveList?.Release();
@@ -260,7 +363,11 @@ public class GPUParticleSystem : MonoBehaviour
         visibleList?.Release();
         counters?.Release();
         dispatchArgs?.Release();
-        drawArgs?.Release();
+        // A pending readback releases its source in the callback after the component is disabled.
+        if (!drawCountReadbackPending)
+            drawArgs?.Release();
+        drawArgs = null;
+        drawCountReadbackPending = false;
 
         if (quadMesh)
             Destroy(quadMesh);
