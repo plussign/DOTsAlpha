@@ -31,9 +31,6 @@ Shader "Custom/GPUParticle"
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 
-            #define UNITY_INDIRECT_DRAW_ARGS IndirectDrawIndexedArgs
-            #include "UnityIndirect.cginc"
-
             struct Particle
             {
                 float4 positionAge;
@@ -66,12 +63,10 @@ Shader "Custom/GPUParticle"
 
             Varyings vert(Attributes input)
             {
-                InitIndirectDrawArgs(0);
                 Varyings output;
 
                 // 根据 Instance ID 获取实际粒子索引
-                uint instanceID = GetIndirectInstanceID(input.svInstanceID);
-                uint particleIndex = _VisibleList[instanceID];
+                uint particleIndex = _VisibleList[input.svInstanceID];
 
                 Particle p = _Particles[particleIndex];
 

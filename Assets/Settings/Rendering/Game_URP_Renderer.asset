@@ -105,6 +105,8 @@ MonoBehaviour:
   m_Enabled: 1
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: bde2d408d2cc45f7a8f6445a017a9e53, type: 3}
-  m_Name: GPU Particle Depth Culling
+  m_Name: GPU Particle Renderer
   m_EditorClassIdentifier: 
   m_Active: 1
+  depthCulling: 1
+  logFrameIds: 1
